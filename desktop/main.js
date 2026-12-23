@@ -17,8 +17,12 @@ const path = require('path');
 const fs = require('fs');
 const { exec } = require('child_process');
 const AI = require('./gemini.js');
+const { createWinHelper } = require('./winhelper.js');
+const { createClipboardKeeper } = require('./clipboardkeeper.js');
 
 const isMac = process.platform === 'darwin';
+const winHelper = createWinHelper();
+const clipboardKeeper = createClipboardKeeper(clipboard);
 const HOTKEY = 'CommandOrControl+Shift+G';
 const REPO_URL = 'https://github.com/riponcm/GemType';
 const RELEASES_URL = REPO_URL + '/releases';
@@ -54,21 +58,9 @@ async function sendCombo(key) { // key: 'c' | 'v'
     await execP(`osascript -e 'tell application "System Events" to keystroke "${key}" using {command down}'`);
     return;
   }
-  // Windows: use real key events (keybd_event) rather than WScript SendKeys,
-  // which is unreliable in Office/Electron apps (Word, Outlook, Claude). Send
-  // Ctrl down, <key> down/up, Ctrl up with tiny gaps so the target registers it.
-  const vk = key === 'c' ? '0x43' : '0x56'; // C / V ; Ctrl = 0x11, KEYUP = 2
-  const script =
-    "Add-Type -Namespace N -Name K -MemberDefinition @'\n" +
-    '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, System.UIntPtr dwExtraInfo);\n' +
-    "'@\n" +
-    '$z=[System.UIntPtr]::Zero;' +
-    '[N.K]::keybd_event(0x11,0,0,$z); Start-Sleep -Milliseconds 15;' +
-    `[N.K]::keybd_event(${vk},0,0,$z); Start-Sleep -Milliseconds 15;` +
-    `[N.K]::keybd_event(${vk},0,2,$z); Start-Sleep -Milliseconds 15;` +
-    '[N.K]::keybd_event(0x11,0,2,$z)';
-  const b64 = Buffer.from(script, 'utf16le').toString('base64');
-  await execP(`powershell -NoProfile -EncodedCommand ${b64}`);
+  // Windows: real key events (keybd_event) rather than WScript SendKeys, which
+  // is unreliable in Office/Electron apps (Word, Outlook, Claude).
+  await winHelper.send(key === 'c' ? 'copy' : 'paste');
 }
 
 function ensureMacAccessibility() {
@@ -88,14 +80,7 @@ async function getFrontTarget() {
       const pid = parseInt(String(out).trim(), 10);
       return Number.isFinite(pid) ? { pid } : null;
     }
-    const script =
-      "Add-Type -Namespace N -Name U -MemberDefinition @'\n" +
-      '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();\n' +
-      '[DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(System.IntPtr h, out int pid);\n' +
-      "'@\n" +
-      '$h=[N.U]::GetForegroundWindow(); $p=0; [void][N.U]::GetWindowThreadProcessId($h,[ref]$p); $p';
-    const b64 = Buffer.from(script, 'utf16le').toString('base64');
-    const out = await execP(`powershell -NoProfile -EncodedCommand ${b64}`);
+    const out = await winHelper.send('front');
     const pid = parseInt(String(out).trim(), 10);
     return Number.isFinite(pid) ? { pid } : null;
   } catch { return null; }
@@ -103,14 +88,12 @@ async function getFrontTarget() {
 
 async function restoreTarget(t) {
   if (!t || !t.pid) return;
+  // Rejects when the window cannot be brought back, so nothing is pasted elsewhere.
+  if (process.platform === 'win32') { await winHelper.send(`activate ${t.pid}`); return; }
   try {
     if (isMac) {
       await execP(
         `osascript -e 'tell application "System Events" to set frontmost of (first application process whose unix id is ${t.pid}) to true'`);
-    } else {
-      const script = `(New-Object -ComObject WScript.Shell).AppActivate([int]${t.pid})`;
-      const b64 = Buffer.from(script, 'utf16le').toString('base64');
-      await execP(`powershell -NoProfile -EncodedCommand ${b64}`);
     }
   } catch { /* best effort */ }
 }
@@ -133,17 +116,23 @@ async function pollClipboard() {
 // modifiers to release, and retry the copy once if the first attempt is empty.
 // Returns { text, previousClipboard } — text is null if nothing was selected.
 async function captureSelection(fromHotkey) {
-  const previousClipboard = clipboard.readText();
+  const previousClipboard = clipboardKeeper.read();
   clipboard.clear();
-  if (fromHotkey) await sleep(250);        // let Cmd+Shift lift
-  await sendCombo('c');
-  let text = await pollClipboard();
-  if (!text) {                             // modifiers are surely up now — retry
-    await sleep(120);
+  try {
+    // Let Cmd+Shift lift. The Windows helper waits for the real key release.
+    if (fromHotkey && isMac) await sleep(250);
     await sendCombo('c');
-    text = await pollClipboard();
+    let text = await pollClipboard();
+    if (!text) {                           // modifiers are surely up now — retry
+      await sleep(120);
+      await sendCombo('c');
+      text = await pollClipboard();
+    }
+    return { text: text || null, previousClipboard };
+  } catch (err) {
+    if (previousClipboard) clipboard.writeText(previousClipboard);
+    throw err;
   }
-  return { text: text || null, previousClipboard };
 }
 
 // ---------------------------------------------------------------------------
@@ -158,12 +147,14 @@ function createPopup() {
   popup = new BrowserWindow({
     width: 460, height: 260, show: false, frame: false, resizable: false,
     alwaysOnTop: true, skipTaskbar: true, transparent: true, hasShadow: true,
-    // Focusable (so mouse clicks on the buttons work — a non-focusable window
-    // can't receive clicks on macOS and just beeps), but shown with
+    // Windows delivers clicks to a non-focusable window, so there the target app
+    // simply never loses focus or its selection. macOS does not (it just beeps),
+    // so there the popup is focusable, but shown with
     // showInactive() so it does NOT steal focus on appear. It only activates on
     // an explicit click; before pasting we hand focus back to the target app.
     // acceptFirstMouse lets that activating click also register as a button press.
     acceptFirstMouse: true,
+    focusable: process.platform !== 'win32',
     webPreferences: { nodeIntegration: true, contextIsolation: false },
   });
   popup.setAlwaysOnTop(true, 'screen-saver');
@@ -181,10 +172,12 @@ function registerPopupKeys() {
   const accept = () => { if (currentJob && currentJob.result) replaceSelection(); };
   if (!reg('Enter', accept)) reg('Return', accept);
   reg('Escape', () => { hidePopup(); currentJob = null; });
-  autoDismiss = setTimeout(() => { hidePopup(); currentJob = null; }, 20000);
 }
+function unreg(accel) { try { globalShortcut.unregister(accel); } catch { /* noop */ } }
+function unregisterEnter() { unreg('Enter'); unreg('Return'); }
 function unregisterPopupKeys() {
-  ['Enter', 'Return', 'Escape'].forEach((a) => { try { globalShortcut.unregister(a); } catch { /* noop */ } });
+  unregisterEnter();
+  unreg('Escape');
   if (autoDismiss) { clearTimeout(autoDismiss); autoDismiss = null; }
 }
 
@@ -197,6 +190,17 @@ function showPopupNearCursor() {
   popup.setPosition(Math.round(px), Math.round(py));
   popup.showInactive();          // show WITHOUT stealing focus from the target
   registerPopupKeys();
+}
+
+function showState(state) {
+  // Nothing to accept: give Enter back to the user's app.
+  if (state.kind === 'error' || state.kind === 'empty') unregisterEnter();
+  // Close by itself after a while, but never while Gemini is still working
+  // (gemini.js has its own time limit).
+  clearTimeout(autoDismiss);
+  autoDismiss = state.kind === 'loading' ? null
+    : setTimeout(() => { hidePopup(); currentJob = null; }, 20000);
+  popup.webContents.send('state', state);
 }
 
 function hidePopup() {
@@ -245,19 +249,27 @@ async function onHotkey(action = 'fix', fromHotkey = false) {
   }
 
   const target = await getFrontTarget();
-  const { text, previousClipboard } = await captureSelection(fromHotkey);
+  let captured;
+  try { captured = await captureSelection(fromHotkey); }
+  catch (err) {
+    currentJob = null;
+    showPopupNearCursor();
+    showState({ kind: 'error', message: friendly(err) });
+    return;
+  }
+  const { text, previousClipboard } = captured;
   if (!text || !text.trim()) {
     // restore clipboard and tell the user nothing was selected
     if (previousClipboard) clipboard.writeText(previousClipboard);
     currentJob = null;
     showPopupNearCursor();
-    popup.webContents.send('state', { kind: 'empty' });
+    showState({ kind: 'empty' });
     return;
   }
 
   currentJob = { text, previousClipboard, action, target };
   showPopupNearCursor();
-  popup.webContents.send('state', { kind: 'loading', action, original: text });
+  showState({ kind: 'loading', action, original: text });
   runJob();
 }
 
@@ -268,16 +280,17 @@ async function runJob() {
     const result = await AI.refine(job.text, job.action, loadSettings());
     if (currentJob !== job) return; // superseded
     job.result = result;
-    popup.webContents.send('state', { kind: 'result', action: job.action, original: job.text, result });
+    showState({ kind: 'result', action: job.action, original: job.text, result });
   } catch (err) {
     if (currentJob !== job) return;
-    popup.webContents.send('state', { kind: 'error', message: friendly(err) });
+    showState({ kind: 'error', message: friendly(err) });
   }
 }
 
 function friendly(err) {
   const m = String((err && err.message) || err);
   if (m === 'NO_API_KEY') return 'Add your Gemini API key in Settings.';
+  if (m === 'TIMEOUT') return 'Gemini did not answer in time — try again.';
   if (m === 'RATE_LIMITED') return 'Gemini rate limit hit — try again in a moment.';
   if (m.startsWith('API_KEY_ERROR')) return 'API key rejected — check it in Settings.';
   if (/not allowed assistive|osascript/i.test(m)) return 'macOS Accessibility permission needed: System Settings → Privacy & Security → Accessibility → enable GemType.';
@@ -292,12 +305,16 @@ async function replaceSelection() {
   if (!job || !job.result) return;
   currentJob = null;                     // guard against a double Enter
   hidePopup();
-  clipboard.writeText(job.result);       // may wake a clipboard-manager popup...
-  await restoreTarget(job.target);       // ...so refocus the target AFTER that
-  await sleep(160);
-  try { await sendCombo('v'); } catch { /* surfaced on next use */ }
-  await sleep(450);
-  if (job.previousClipboard) clipboard.writeText(job.previousClipboard);
+  clipboardKeeper.paste(job.result, job.previousClipboard); // may wake a clipboard-manager popup...
+  try {
+    await restoreTarget(job.target);     // ...so refocus the target AFTER that
+    await sleep(160);
+    await sendCombo('v');
+  } catch {
+    clipboardKeeper.keep();
+    showPopupNearCursor();
+    showState({ kind: 'error', message: `Could not paste. The corrected text is on your clipboard: press ${isMac ? 'Cmd' : 'Ctrl'}+V.` });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +328,7 @@ ipcMain.on('popup', async (_e, msg) => {
   } else if (msg.type === 'rerun') {
     if (!currentJob) return;
     currentJob.action = msg.action;
-    popup.webContents.send('state', { kind: 'loading', action: msg.action, original: currentJob.text });
+    showState({ kind: 'loading', action: msg.action, original: currentJob.text });
     runJob();
   } else if (msg.type === 'close') { hidePopup(); currentJob = null; }
   else if (msg.type === 'openSettings') { hidePopup(); openSettings(); }
@@ -358,6 +375,7 @@ app.whenReady().then(() => {
   ]));
 
   createPopup();
+  if (process.platform === 'win32') winHelper.start(); // ready before the first hotkey
 
   const ok = globalShortcut.register(HOTKEY, () => onHotkey('fix', true));
   if (!ok) console.error('GemType: failed to register global hotkey', HOTKEY);
@@ -367,4 +385,4 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', (e) => e.preventDefault()); // tray app: keep running
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => { globalShortcut.unregisterAll(); winHelper.stop(); });
