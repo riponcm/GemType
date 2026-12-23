@@ -114,7 +114,8 @@ async function pollClipboard() {
 // is still physically holding Cmd+Shift. Sending Cmd+C right away makes the OS
 // see Cmd+Shift+C (not copy), so nothing is captured. We wait for the
 // modifiers to release, and retry the copy once if the first attempt is empty.
-// Returns { text, previousClipboard } — text is null if nothing was selected.
+// The user's clipboard is put back right away, so it does not matter how the
+// popup is closed later. Returns null if nothing was selected.
 async function captureSelection(fromHotkey) {
   const previousClipboard = clipboardKeeper.read();
   clipboard.clear();
@@ -128,10 +129,10 @@ async function captureSelection(fromHotkey) {
       await sendCombo('c');
       text = await pollClipboard();
     }
-    return { text: text || null, previousClipboard };
-  } catch (err) {
+    return text || null;
+  } finally {
     if (previousClipboard) clipboard.writeText(previousClipboard);
-    throw err;
+    else clipboard.clear();
   }
 }
 
@@ -141,7 +142,8 @@ async function captureSelection(fromHotkey) {
 let tray = null;
 let popup = null;
 let settingsWin = null;
-let currentJob = null; // { text, previousClipboard, action }
+let currentJob = null; // { text, action, target, result }
+let capturing = false;
 
 function createPopup() {
   popup = new BrowserWindow({
@@ -241,6 +243,7 @@ function showAbout() {
 // The hotkey flow
 
 async function onHotkey(action = 'fix', fromHotkey = false) {
+  if (capturing) return; // a second press would read the clipboard mid-copy
   const settings = loadSettings();
   if (!settings.apiKey) { openSettings(); return; }
   if (!ensureMacAccessibility()) {
@@ -248,26 +251,28 @@ async function onHotkey(action = 'fix', fromHotkey = false) {
     return;
   }
 
-  const target = await getFrontTarget();
-  let captured;
-  try { captured = await captureSelection(fromHotkey); }
-  catch (err) {
+  let target;
+  let text;
+  capturing = true;
+  try {
+    target = await getFrontTarget();
+    text = await captureSelection(fromHotkey);
+  } catch (err) {
     currentJob = null;
     showPopupNearCursor();
     showState({ kind: 'error', message: friendly(err) });
     return;
+  } finally {
+    capturing = false;
   }
-  const { text, previousClipboard } = captured;
   if (!text || !text.trim()) {
-    // restore clipboard and tell the user nothing was selected
-    if (previousClipboard) clipboard.writeText(previousClipboard);
     currentJob = null;
     showPopupNearCursor();
     showState({ kind: 'empty' });
     return;
   }
 
-  currentJob = { text, previousClipboard, action, target };
+  currentJob = { text, action, target };
   showPopupNearCursor();
   showState({ kind: 'loading', action, original: text });
   runJob();
@@ -305,7 +310,7 @@ async function replaceSelection() {
   if (!job || !job.result) return;
   currentJob = null;                     // guard against a double Enter
   hidePopup();
-  clipboardKeeper.paste(job.result, job.previousClipboard); // may wake a clipboard-manager popup...
+  clipboardKeeper.paste(job.result, clipboardKeeper.read()); // may wake a clipboard-manager popup...
   try {
     await restoreTarget(job.target);     // ...so refocus the target AFTER that
     await sleep(160);
@@ -327,7 +332,8 @@ ipcMain.on('popup', async (_e, msg) => {
     hidePopup(); currentJob = null;
   } else if (msg.type === 'rerun') {
     if (!currentJob) return;
-    currentJob.action = msg.action;
+    // A new job: drops the old result and any answer still on its way.
+    currentJob = { ...currentJob, action: msg.action, result: null };
     showState({ kind: 'loading', action: msg.action, original: currentJob.text });
     runJob();
   } else if (msg.type === 'close') { hidePopup(); currentJob = null; }

@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const Module = require('module');
+const { REFINE_PROMPTS } = require('../gemini.js');
 
 Object.defineProperty(process, 'platform', { value: 'win32' });
 const realTimeout = global.setTimeout;
@@ -16,6 +17,7 @@ const wait = (appMs) => new Promise((r) => realTimeout(r, appMs / SPEED));
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'gemtype-test-'));
 fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ apiKey: 'K' }));
 
+const ipc = {};       // popup -> main handlers
 const keys = {};      // registered global shortcuts
 const states = [];    // states sent to the popup
 let popup;
@@ -36,7 +38,7 @@ const electron = {
   nativeImage: { createFromPath: () => ({}) },
   screen: { getCursorScreenPoint: () => ({ x: 10, y: 10 }), getDisplayNearestPoint: () => ({ workArea: area }) },
   globalShortcut: { register: (k, cb) => { keys[k] = cb; return true; }, unregister: (k) => { delete keys[k]; }, unregisterAll() {} },
-  ipcMain: { on() {}, handle() {} },
+  ipcMain: { on: (c, f) => { ipc[c] = f; }, handle() {} },
   BrowserWindow, clipboard: clip,
 };
 
@@ -59,9 +61,13 @@ Module._load = function (id, ...rest) {
 };
 
 let geminiMs = 0;
-global.fetch = async () => {
-  await wait(geminiMs);
-  return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: '{"rewritten":"she doesn\'t"}' }] } }] }) };
+let rewrites = {};    // tone -> { ms, text }, for answers that differ per tone
+global.fetch = async (_url, opts) => {
+  const prompt = JSON.parse(opts.body).systemInstruction.parts[0].text;
+  const tone = Object.keys(rewrites).find((t) => prompt.startsWith(REFINE_PROMPTS[t]));
+  const { ms, text } = tone ? rewrites[tone] : { ms: geminiMs, text: "she doesn't" };
+  await wait(ms);
+  return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ rewritten: text }) }] } }] }) };
 };
 
 const lastState = () => states[states.length - 1];
@@ -110,6 +116,55 @@ async function fix() {
   assert.strictEqual(popup.shown, true, 'still open 15 s after a slow result');
   await wait(8000);
   assert.strictEqual(popup.shown, false, 'closes in the end');
+
+  geminiMs = 0;
+
+  // 4. switching tone twice shows the last tone, even if its answer came first
+  const rerun = (action) => ipc.popup(null, { type: 'rerun', action });
+  rewrites = { improve: { ms: 3000, text: 'improved' }, formal: { ms: 500, text: 'formal' } };
+  await fix();
+  rerun('improve');
+  await wait(200);
+  rerun('formal');
+  await wait(5000);
+  assert.deepStrictEqual([lastState().action, lastState().result], ['formal', 'formal'], 'late answer of another tone');
+
+  // 5. Enter while a new tone is loading does not paste the previous result
+  rerun('improve');
+  await wait(300);
+  keys.Enter();
+  await wait(700);
+  assert.ok(!sent.includes('paste'), 'pasted a result that is no longer shown');
+  await wait(4000);
+  keys.Enter();
+  await wait(1000);
+  assert.strictEqual(clip.text, 'improved', 'Enter works once the new tone is there');
+  await wait(4000);
+
+  // 6. closing the popup without replacing leaves the user's clipboard alone
+  await fix();
+  keys.Escape();
+  await wait(300);
+  assert.strictEqual(clip.text, 'mine', 'clipboard after cancel');
+
+  // 7. something copied while the popup is open survives Replace
+  await fix();
+  clip.text = 'newer';
+  keys.Enter();
+  await wait(5000);
+  assert.strictEqual(clip.text, 'newer', 'copied while the popup was open');
+
+  // 8. pressing the hotkey twice quickly captures once
+  clip.text = 'mine';
+  sent = [];
+  keys['CommandOrControl+Shift+G']();
+  await wait(20);
+  keys['CommandOrControl+Shift+G']();
+  await wait(1500);
+  assert.deepStrictEqual(sent, ['front', 'copy'], 'second press ignored while capturing');
+  keys.Escape();
+  await wait(300);
+  assert.strictEqual(clip.text, 'mine', 'clipboard after a double press');
 
   fs.rmSync(userData, { recursive: true });
   console.log('main.test.js: all assertions passed');
