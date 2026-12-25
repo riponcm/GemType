@@ -7,7 +7,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/gemini.test.js",
+    "test": "node test/gemini.test.js && node test/winhelper.test.js && node test/clipboardkeeper.test.js && node test/main.test.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder"
   },
@@ -25,6 +25,8 @@
     "files": [
       "main.js",
       "gemini.js",
+      "winhelper.js",
+      "clipboardkeeper.js",
       "popup.html",
       "settings.html",
       "assets/**/*"

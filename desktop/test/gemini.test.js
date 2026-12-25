@@ -51,5 +51,15 @@ const envelope = (payload) => ({
   });
   await AI.refine('x', 'improve', { apiKey: 'K', language: 'Bengali' }, f3);
 
+  // 5. a stalled request is aborted instead of hanging
+  const http = require('http');
+  const server = http.createServer(() => { /* never answers */ });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const stalled = (url, opts) => fetch(`http://127.0.0.1:${server.address().port}`, opts);
+  const guard = new Promise((r) => setTimeout(r, 1500, 'still waiting').unref());
+  await assert.rejects(() => Promise.race([AI.refine('x', 'fix', { apiKey: 'K' }, stalled, 100), guard]), /^Error: TIMEOUT$/);
+  server.closeAllConnections();
+  server.close();
+
   console.log('gemini.test.js: all assertions passed');
 })().catch((e) => { console.error('TEST FAILED:', e.message); process.exit(1); });

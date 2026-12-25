@@ -20,7 +20,9 @@ const REFINE_SCHEMA = {
   required: ['rewritten'],
 };
 
-async function callGemini(settings, body, fetchImpl) {
+const TIMEOUT_MS = 10000;
+
+async function callGemini(settings, body, fetchImpl, timeoutMs = TIMEOUT_MS) {
   const doFetch = fetchImpl || fetch;
   if (!settings.apiKey) throw new Error('NO_API_KEY');
   const model = settings.model || 'gemini-3.1-flash-lite';
@@ -28,6 +30,7 @@ async function callGemini(settings, body, fetchImpl) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.apiKey },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs), // also covers reading the body
   });
   if (res.status === 429) throw new Error('RATE_LIMITED');
   if (res.status === 400 || res.status === 403) {
@@ -44,7 +47,7 @@ async function callGemini(settings, body, fetchImpl) {
 }
 
 // Rewrite `text` with the given action. Returns the rewritten string.
-async function refine(text, action, settings, fetchImpl) {
+async function refine(text, action, settings, fetchImpl, timeoutMs) {
   const instruction = REFINE_PROMPTS[action] || REFINE_PROMPTS.fix;
   const lang =
     !settings.language || settings.language === 'auto'
@@ -60,7 +63,9 @@ async function refine(text, action, settings, fetchImpl) {
       responseMimeType: 'application/json',
       responseSchema: REFINE_SCHEMA,
     },
-  }, fetchImpl);
+  }, fetchImpl, timeoutMs).catch((err) => {
+    throw err.name === 'TimeoutError' ? new Error('TIMEOUT') : err;
+  });
   if (typeof parsed.rewritten !== 'string' || !parsed.rewritten.trim()) throw new Error('EMPTY_RESPONSE');
   return parsed.rewritten;
 }
